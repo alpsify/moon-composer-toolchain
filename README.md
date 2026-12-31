@@ -38,12 +38,12 @@ composer:
 The toolchain applies to every project with `language: php`, and to any project that has a
 `composer.json`. Projects without a `composer.json` are skipped.
 
-Tested with moon 2.5.4 and 2.6.5.
+Tested with moon 2.5.4 and 2.6.10.
 
 ## What a sync does
 
-The sync runs with `moon sync projects`, and before any task of a project runs (`moon run`,
-`moon check`, `moon ci`). Given:
+The sync runs with `moon sync` or `moon sync projects`, and before any task of a project runs
+(`moon run`, `moon check`, `moon ci`). Given:
 
 ```yaml
 # projects/tera/api/moon.yml
@@ -95,8 +95,12 @@ The rules:
 - **Constraints are yours.** A new requirement gets `dependencyVersionConstraint`; one that is
   already there keeps the constraint it has.
 - **Removing a `dependsOn` removes the package** from `require`, `require-dev` and
-  `repositories`. Only workspace packages are ever removed: the plugin recognizes them from the
-  `repositories` it maintains, and never touches a requirement like `symfony/console`.
+  `repositories`. So does deleting, moving or renaming a package: what refers to the old one goes
+  away.
+- **Only workspace packages are ever removed**: the packages of the projects that have the
+  toolchain, and the ones named in the `repositories` the plugin maintains. A requirement like
+  `symfony/console` is never touched, but a workspace package required by hand, without the
+  matching `dependsOn`, is removed. Set `pruneWorkspaceDependencies` to `false` to keep it.
 - **Transitive packages are registered.** Composer reads `repositories` from the root package
   only, so a package required by one of the project's dependencies is added to `repositories` as
   well, but not to `require`.
@@ -187,7 +191,13 @@ composer:
 
 In this mode, a `path` repository counts as a workspace package, and can be removed by the sync,
 when it points to a directory of the workspace that holds a moon project config (`moon.yml`…)
-and a `composer.json`. Any other repository is left alone.
+and a `composer.json`. So does one that points to a place of the workspace without a
+`composer.json`, when its `options.versions` names a single package: that is what remains of a
+package that was deleted or moved. Any other repository is left alone.
+
+With `syncPathRepositories: false` or an empty `pathRepositoryVersion`, nothing in the manifest
+remembers a package that no longer exists in the workspace. Drop it from `dependsOn` and sync
+before you delete it, or remove its requirement by hand.
 
 ## Build
 
@@ -206,7 +216,12 @@ The code is split in two:
 - `src/manifest.rs` holds all the `composer.json` logic. It has no dependency on moon and is
   unit tested natively.
 - `src/tier1.rs` is the plugin itself: the functions moon calls (`register_toolchain`,
-  `define_toolchain_config`, `sync_project`), which read the project graph and the files.
+  `define_toolchain_config`, `extend_project_graph`, `sync_project`), which read the project graph
+  and the files.
+
+`extend_project_graph` doesn't change the graph. It lists the packages of the workspace in
+`.moon/cache/composer-packages.json`, which is how `sync_project` recognizes one that is no longer
+in `dependsOn`.
 
 The moon crates are pinned in `Cargo.toml` to the versions moon 2.5 was built with, and
 `Cargo.lock` comes from moon's own, since the host and the plugin exchange those types as JSON.

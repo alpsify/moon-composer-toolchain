@@ -50,6 +50,30 @@ pub struct WorkspacePackage {
     pub section: Option<Section>,
 }
 
+/// What the URL of a `path` repository leads to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathTarget {
+    /// A package of the workspace, given its name.
+    Package(String),
+
+    /// A place of the workspace that holds no package, such as the one a
+    /// package was deleted or moved from.
+    Missing,
+
+    /// Anything else, which is none of the sync's business.
+    Other,
+}
+
+/// What the sync asks about the workspace, to tell its packages from others.
+pub struct Workspace<'a> {
+    /// What the URL of an existing `path` repository leads to. Only called
+    /// when each package has its own repository.
+    pub path_target: &'a dyn Fn(&str) -> PathTarget,
+
+    /// Whether a package that is required lives in the workspace.
+    pub is_package: &'a dyn Fn(&str) -> bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SyncSettings {
     /// Sync `require` and `require-dev`.
@@ -107,21 +131,17 @@ impl SyncReport {
 /// Syncs `require`, `require-dev` and `repositories` of a `composer.json`
 /// with the workspace packages the project depends on, and reports what it
 /// changed.
-///
-/// `resolve_path_repository` maps the URL of an existing `path` repository to
-/// the name of the workspace package it points to, if it is one. It is only
-/// called when each package has its own repository.
 pub fn sync_manifest(
     root: &mut JsonMap,
     packages: &[WorkspacePackage],
     settings: &SyncSettings,
-    resolve_path_repository: &dyn Fn(&str) -> Option<String>,
+    workspace: &Workspace,
 ) -> SyncReport {
     let mut report = SyncReport::default();
 
-    // Has to be read before the repositories are synced, as they are the
-    // record of what a previous sync added.
-    let known = known_workspace_packages(root, settings, resolve_path_repository);
+    // Has to be read before the repositories are synced, as they are a record
+    // of what a previous sync added.
+    let known = known_workspace_packages(root, settings, workspace);
 
     if settings.sync_requirements {
         sync_requirements(root, packages, &known, settings, &mut report);
@@ -130,26 +150,26 @@ pub fn sync_manifest(
     if settings.sync_repositories {
         match &settings.repository_url {
             Some(url) => sync_shared_repository(root, packages, url, settings, &mut report),
-            None => sync_package_repositories(
-                root,
-                packages,
-                settings,
-                resolve_path_repository,
-                &mut report,
-            ),
+            None => {
+                sync_package_repositories(root, packages, settings, workspace, &mut report);
+            }
         }
     }
 
     report
 }
 
-/// Names of the workspace packages the manifest already knows about, which is
+/// Names of the workspace packages the manifest already refers to, which is
 /// what tells a requirement the sync may remove (`lychen/core`) from one it
 /// must never touch (`symfony/console`).
+///
+/// The repositories are not enough: they may not be synced, or not name their
+/// packages. The workspace is not enough either: it no longer has the packages
+/// that were deleted from it.
 fn known_workspace_packages(
     root: &JsonMap,
     settings: &SyncSettings,
-    resolve_path_repository: &dyn Fn(&str) -> Option<String>,
+    workspace: &Workspace,
 ) -> Vec<String> {
     let mut names = vec![];
 
@@ -158,15 +178,38 @@ fn known_workspace_packages(
             continue;
         };
 
+        let versions = || {
+            repository_versions(repo.get("options"))
+                .into_iter()
+                .flat_map(|versions| versions.keys().cloned())
+        };
+
         match &settings.repository_url {
             Some(shared_url) => {
-                if same_url(url, shared_url)
-                    && let Some(versions) = repository_versions(repo.get("options"))
-                {
-                    names.extend(versions.keys().cloned());
+                if same_url(url, shared_url) {
+                    names.extend(versions());
                 }
             }
-            None => names.extend(resolve_path_repository(url)),
+            None => match (workspace.path_target)(url) {
+                PathTarget::Package(name) => {
+                    names.push(name);
+                    // The name it had, when the package was renamed
+                    names.extend(versions());
+                }
+                PathTarget::Missing => names.extend(single_package(repo)),
+                PathTarget::Other => {}
+            },
+        }
+    }
+
+    for section in [Section::Require, Section::RequireDev] {
+        if let Some(requirements) = root.get(section.key()).and_then(Value::as_object) {
+            names.extend(
+                requirements
+                    .keys()
+                    .filter(|name| (workspace.is_package)(name))
+                    .cloned(),
+            );
         }
     }
 
@@ -431,23 +474,25 @@ fn sync_package_repositories(
     root: &mut JsonMap,
     packages: &[WorkspacePackage],
     settings: &SyncSettings,
-    resolve_path_repository: &dyn Fn(&str) -> Option<String>,
+    workspace: &Workspace,
     report: &mut SyncReport,
 ) {
     if settings.prune {
-        let is_stale = |repo: &Value| {
-            path_repository_url(repo)
-                .and_then(resolve_path_repository)
-                .is_some_and(|name| !packages.iter().any(|package| package.name == name))
+        // Name of the package of a repository that has no reason to be there
+        let stale_package = |repo: &Value| match (workspace.path_target)(path_repository_url(repo)?)
+        {
+            PathTarget::Package(name) => {
+                (!packages.iter().any(|package| package.name == name)).then_some(name)
+            }
+            PathTarget::Missing => single_package(repo),
+            PathTarget::Other => None,
         };
 
         let stale = repositories(root)
-            .filter(|repo| is_stale(repo))
-            .filter_map(path_repository_url)
-            .filter_map(|url| resolve_path_repository(url).map(|name| (url.to_owned(), name)))
+            .filter_map(|repo| Some((path_repository_url(repo)?.to_owned(), stale_package(repo)?)))
             .collect::<Vec<_>>();
 
-        if remove_repositories(root, &is_stale) {
+        if remove_repositories(root, &|repo| stale_package(repo).is_some()) {
             for (url, name) in stale {
                 report.package(&name, format!("Removed the path repository {url}"));
             }
@@ -458,7 +503,7 @@ fn sync_package_repositories(
         let points_to_package = |repo: &Value| {
             path_repository_url(repo).is_some_and(|url| {
                 same_url(url, &package.path)
-                    || resolve_path_repository(url).is_some_and(|name| name == package.name)
+                    || (workspace.path_target)(url) == PathTarget::Package(package.name.clone())
             })
         };
 
@@ -502,6 +547,12 @@ fn sync_package_repositories(
                 .unwrap_or_default();
 
             if versions.get(&package.name) != Some(&version) {
+                // The repository holds a single package: any other name is one
+                // it no longer has
+                if settings.prune {
+                    versions.clear();
+                }
+
                 versions.insert(package.name.clone(), version);
                 set_repository_option(repo, "versions", Value::Object(versions));
                 report.package(
@@ -561,6 +612,16 @@ fn repository_versions(options: Option<&Value>) -> Option<&JsonMap> {
     options
         .and_then(|options| options.get("versions"))
         .and_then(Value::as_object)
+}
+
+/// Name of the one package a repository gives a version to, the way the sync
+/// writes it.
+fn single_package(repo: &Value) -> Option<String> {
+    let versions = repository_versions(repo.get("options"))?;
+
+    (versions.len() == 1)
+        .then(|| versions.keys().next().cloned())
+        .flatten()
 }
 
 /// URL of the repository when it is a `path` one.
@@ -828,8 +889,23 @@ mod tests {
         value.as_object().unwrap().clone()
     }
 
-    fn no_resolve(_: &str) -> Option<String> {
-        None
+    fn no_resolve(_: &str) -> PathTarget {
+        PathTarget::Other
+    }
+
+    /// The report of a sync that only knows the workspace by its paths.
+    fn report_sync(
+        root: &mut JsonMap,
+        packages: &[WorkspacePackage],
+        settings: &SyncSettings,
+        path_target: &dyn Fn(&str) -> PathTarget,
+    ) -> SyncReport {
+        let workspace = Workspace {
+            path_target,
+            is_package: &|_| false,
+        };
+
+        super::sync_manifest(root, packages, settings, &workspace)
     }
 
     /// The description of the changes, which is all most tests look at.
@@ -837,15 +913,19 @@ mod tests {
         root: &mut JsonMap,
         packages: &[WorkspacePackage],
         settings: &SyncSettings,
-        resolve_path_repository: &dyn Fn(&str) -> Option<String>,
+        path_target: &dyn Fn(&str) -> PathTarget,
     ) -> Vec<String> {
-        super::sync_manifest(root, packages, settings, resolve_path_repository).changes
+        report_sync(root, packages, settings, path_target).changes
     }
 
-    /// Resolves `../../../libs/php/<dir>` to `lychen/<dir>`.
-    fn resolve_libs(url: &str) -> Option<String> {
-        url.strip_prefix("../../../libs/php/")
-            .map(|dir| format!("lychen/{dir}"))
+    /// Resolves `../../../libs/php/<dir>` to `lychen/<dir>`, except for the
+    /// directories that were `deleted`.
+    fn resolve_libs(url: &str) -> PathTarget {
+        match url.strip_prefix("../../../libs/php/") {
+            Some("deleted") => PathTarget::Missing,
+            Some(dir) => PathTarget::Package(format!("lychen/{dir}")),
+            None => PathTarget::Other,
+        }
     }
 
     fn keys(value: &Value) -> Vec<&str> {
@@ -922,16 +1002,14 @@ mod tests {
             let packages = vec![prod("lychen/core"), dev("lychen/model"), prod("lychen/api")];
 
             // Moved, added and removed, in that order. Nothing happens to core.
-            let report =
-                crate::manifest::sync_manifest(&mut root, &packages, &settings(), &no_resolve);
+            let report = report_sync(&mut root, &packages, &settings(), &no_resolve);
 
             assert_eq!(
                 report.packages,
                 ["lychen/model", "lychen/api", "lychen/test"]
             );
 
-            let report =
-                crate::manifest::sync_manifest(&mut root, &packages, &settings(), &no_resolve);
+            let report = report_sync(&mut root, &packages, &settings(), &no_resolve);
 
             assert_eq!(report.packages, Vec::<String>::new());
         }
@@ -1105,6 +1183,55 @@ mod tests {
                 })
             );
             assert_eq!(root["require-dev"], json!({ "phpunit/phpunit": "13.4.*" }));
+        }
+
+        /// Nothing in the manifest itself tells that the package is one of the
+        /// workspace: the repositories are not synced, or don't name it.
+        #[test]
+        fn removes_a_dropped_dependency_the_repositories_do_not_name() {
+            let unlisted = [
+                SyncSettings {
+                    sync_repositories: false,
+                    ..settings()
+                },
+                SyncSettings {
+                    repository_version: None,
+                    ..settings()
+                },
+            ];
+
+            for settings in unlisted {
+                let mut root = manifest(json!({
+                    "name": "lychen/tera-api",
+                    "require": { "symfony/yaml": "8.1.*" }
+                }));
+                let workspace = Workspace {
+                    path_target: &no_resolve,
+                    is_package: &|name| name.starts_with("lychen/"),
+                };
+
+                super::super::sync_manifest(&mut root, &api_packages(), &settings, &workspace);
+
+                let report = super::super::sync_manifest(
+                    &mut root,
+                    &[prod("lychen/core")],
+                    &settings,
+                    &workspace,
+                );
+
+                assert_eq!(
+                    root["require"],
+                    json!({ "symfony/yaml": "8.1.*", "lychen/core": "*" })
+                );
+                assert_eq!(root["require-dev"], json!({}));
+                assert_eq!(
+                    report.changes,
+                    [
+                        "Removed lychen/model from require",
+                        "Removed lychen/test from require-dev"
+                    ]
+                );
+            }
         }
 
         #[test]
@@ -1407,16 +1534,111 @@ mod tests {
         }
 
         #[test]
+        fn removes_a_dependency_deleted_from_the_workspace() {
+            let mut root = manifest(json!({
+                "name": "lychen/tera-api",
+                "require": { "lychen/core": "*", "lychen/old": "*" },
+                "repositories": [
+                    {
+                        "type": "path",
+                        "url": "../../../libs/php/deleted",
+                        "options": { "versions": { "lychen/old": "0.0.0" } }
+                    }
+                ]
+            }));
+
+            sync_manifest(
+                &mut root,
+                &[prod("lychen/core")],
+                &settings(),
+                &resolve_libs,
+            );
+
+            assert_eq!(root["require"], json!({ "lychen/core": "*" }));
+            assert_eq!(root["repositories"].as_array().unwrap().len(), 1);
+            assert_eq!(root["repositories"][0]["url"], "../../../libs/php/core");
+        }
+
+        #[test]
+        fn follows_a_dependency_that_moved() {
+            let mut root = manifest(json!({
+                "name": "lychen/tera-api",
+                "require": { "lychen/core": "^1.2" },
+                "repositories": [
+                    {
+                        "type": "path",
+                        "url": "../../../libs/php/deleted",
+                        "options": { "versions": { "lychen/core": "0.0.0" } }
+                    }
+                ]
+            }));
+
+            sync_manifest(
+                &mut root,
+                &[prod("lychen/core")],
+                &settings(),
+                &resolve_libs,
+            );
+
+            assert_eq!(root["require"], json!({ "lychen/core": "^1.2" }));
+            assert_eq!(root["repositories"].as_array().unwrap().len(), 1);
+            assert_eq!(root["repositories"][0]["url"], "../../../libs/php/core");
+        }
+
+        #[test]
+        fn follows_a_dependency_that_was_renamed() {
+            let mut root = manifest(json!({
+                "name": "lychen/tera-api",
+                "require": { "lychen/old": "*" },
+                "repositories": [
+                    {
+                        "type": "path",
+                        "url": "../../../libs/php/core",
+                        "options": { "versions": { "lychen/old": "0.0.0" } }
+                    }
+                ]
+            }));
+
+            sync_manifest(
+                &mut root,
+                &[prod("lychen/core")],
+                &settings(),
+                &resolve_libs,
+            );
+
+            assert_eq!(root["require"], json!({ "lychen/core": "*" }));
+            assert_eq!(
+                root["repositories"][0]["options"]["versions"],
+                json!({ "lychen/core": "0.0.0" })
+            );
+        }
+
+        #[test]
+        fn keeps_a_missing_repository_it_did_not_write() {
+            let mut root = manifest(json!({
+                "name": "lychen/tera-api",
+                "require": { "acme/patched": "*" },
+                "repositories": [
+                    { "type": "path", "url": "../../../libs/php/deleted" }
+                ]
+            }));
+            let before = root.clone();
+
+            sync_manifest(&mut root, &[], &settings(), &resolve_libs);
+
+            assert_eq!(root, before);
+        }
+
+        #[test]
         fn reports_the_packages_of_the_repositories_it_changed() {
             let mut root = manifest(json!({ "name": "lychen/tera-api" }));
             let packages = vec![prod("lychen/core"), package("lychen/model", None)];
 
-            let report =
-                crate::manifest::sync_manifest(&mut root, &packages, &settings(), &resolve_libs);
+            let report = report_sync(&mut root, &packages, &settings(), &resolve_libs);
 
             assert_eq!(report.packages, ["lychen/core", "lychen/model"]);
 
-            let report = crate::manifest::sync_manifest(
+            let report = report_sync(
                 &mut root,
                 &[prod("lychen/core")],
                 &settings(),
