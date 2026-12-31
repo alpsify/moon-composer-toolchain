@@ -1,6 +1,6 @@
 [package]
 name = "composer_toolchain"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Composer toolchain WASM plugin for moon: keeps composer.json in sync with the project graph."
 license = "MIT"
