@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "composer_toolchain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "extism-pdk",
  "moon_common",

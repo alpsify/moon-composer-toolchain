@@ -18,12 +18,12 @@ Enable the toolchain in `.moon/toolchains.yml`:
 
 ```yaml
 composer:
-  plugin: github://alpsify/moon-composer-toolchain@v0.1.0
+  plugin: github://alpsify/moon-composer-toolchain@v0.2.0
 ```
 
 moon downloads the `.wasm` attached to that
 [release](https://github.com/alpsify/moon-composer-toolchain/releases) and caches it.
-Without the `@v0.1.0`, it follows the latest release instead. In CI, set `GITHUB_TOKEN` so that
+Without the `@v0.2.0`, it follows the latest release instead. In CI, set `GITHUB_TOKEN` so that
 the download doesn't run into GitHub's rate limits.
 
 The plugin can also be vendored: download `composer_toolchain.wasm` from a release (or
@@ -153,7 +153,7 @@ Docker build context, for instance):
 
 ```yaml
 composer:
-  plugin: github://alpsify/moon-composer-toolchain@v0.1.0
+  plugin: github://alpsify/moon-composer-toolchain@v0.2.0
   pathRepositoryUrl: ../packages/*
   pathRepositorySymlink: false
 ```
@@ -168,7 +168,7 @@ the workspace:
 
 ```yaml
 composer:
-  plugin: github://alpsify/moon-composer-toolchain@v0.1.0
+  plugin: github://alpsify/moon-composer-toolchain@v0.2.0
   pathRepositorySymlink: true
 ```
 
@@ -233,8 +233,8 @@ once and check that it reports nothing unexpected.
 Bump `version` in `Cargo.toml`, then tag the commit with the same version and push the tag:
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The `Release` workflow builds the plugin and publishes a GitHub release with the `.wasm`
