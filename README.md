@@ -1,6 +1,6 @@
 # moon Composer toolchain
 
-A [moon](https://moonrepo.dev/moon) toolchain plugin that keeps the `composer.json` of the PHP
+A [moon](https://titon.dev/moon) toolchain plugin that keeps the `composer.json` of the PHP
 projects of a monorepo in sync with the project graph, the way the built-in JavaScript and
 TypeScript toolchains maintain `package.json` and `tsconfig.json`.
 
